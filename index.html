@@ -108,7 +108,8 @@
     const rand = (a,b) => a + Math.random() * (b-a);
     let W=innerWidth,H=innerHeight,DPR=1,running=false,paused=false,over=false,last=0,raf=0;
     let time=60,lastSecond=60,seed=Math.random()*1e9|0,muted=false,audio=null,toastTimer,playerCount=1;
-    let objects=[],rival=null,elapsed=0;
+    let objects=[],rivals=[],elapsed=0,rivalSpawnTimer=1;
+    const INITIAL_RIVAL_COUNT=3,MAX_RIVALS=5;
     const keys=new Set();
 
     function resize() {
@@ -168,7 +169,7 @@
     function generateWorld() {
       objects=[];
       for(let gx=-8;gx<=8;gx++) for(let gy=-8;gy<=8;gy++) {
-        for(let i=0;i<7;i++) {
+        for(let i=0;i<14;i++) {
           const n=noise(gx*100+i,gy*100+i);
           const bx=gx*640+rand(100,540), by=gy*640+rand(100,540);
           let kind,tier,r;
@@ -196,22 +197,28 @@
 
     function spawnRival() {
       const active=activePlayers();
-      const cx=active.reduce((sum,p)=>sum+p.x,0)/active.length, cy=active.reduce((sum,p)=>sum+p.y,0)/active.length;
+      const targetCounts=new Map(active.map(p=>[p.id,0]));
+      rivals.forEach(enemy=>{
+        if(targetCounts.has(enemy.targetId))targetCounts.set(enemy.targetId,targetCounts.get(enemy.targetId)+1);
+      });
+      const target=active.reduce((least,p)=>targetCounts.get(p.id)<targetCounts.get(least.id)?p:least,active[0]);
       const a=Math.random()*Math.PI*2;
-      rival={x:cx+Math.cos(a)*700,y:cy+Math.sin(a)*700,vx:0,vy:0,r:28,pulse:0};
-      showToast('Crimson Rival is hunting!');
+      const size=target.r*(1.08+Math.random()*.12);
+      rivals.push({targetId:target.id,x:target.x+Math.cos(a)*1050,y:target.y+Math.sin(a)*1050,vx:0,vy:0,r:Math.min(240,size),pulse:0});
+      showToast(rivals.length===1?'A Crimson Rival is hunting!':`${rivals.length} Crimson Rivals are hunting!`);
     }
 
     function edible(o,r) { return r > o.r * (o.tier>=4?1.05:o.tier>=3?1.12:1.18); }
     function growth(o,r) {
       const values={lamp:.18,tree:.34,car:.7,bus:1.6,shop:2.8,building:5};
-      return (values[o.kind]||.2)*clamp(o.r/r*.1?o.r/r*2:.1,.1,1)/(1+(r-22)*.018);
+      const relevance=clamp(o.r/r*2,.1,1);
+      return 1.35*(values[o.kind]||.2)*relevance/(1+(r-22)*.018);
     }
 
     function reset() {
       seed=Math.random()*1e9|0; objects=[];
       generateWorld();
-      time=60; lastSecond=60; over=false; paused=false; running=true; elapsed=0; rival=null;
+      time=60; lastSecond=60; over=false; paused=false; running=true; elapsed=0; rivals=[]; rivalSpawnTimer=1;
       const starts=[[-140,0],[140,0]];
       players.forEach((p,i)=>{p.x=starts[i][0];p.y=starts[i][1];p.camX=p.x;p.camY=p.y;p.r=22;p.score=0;p.vx=p.vy=0;p.respawn=0;p.invuln=0;p.pointer.active=false;});
       modeChoice.hidden=true;
@@ -249,7 +256,11 @@
       elapsed+=dt; time-=dt;
       const sec=Math.ceil(time); if(sec<lastSecond){lastSecond=sec;updateHUD();}
       if(time<=0){finish();return;}
-      if(!rival&&Math.random()<dt*.12) spawnRival();
+      rivalSpawnTimer-=dt;
+      if(rivals.length<MAX_RIVALS&&rivalSpawnTimer<=0){
+        spawnRival();
+        rivalSpawnTimer=rivals.length<INITIAL_RIVAL_COUNT?2.5:8;
+      }
 
       activePlayers().forEach(p=>{
         if(p.respawn>0){p.respawn-=dt;p.invuln=Math.max(0,p.invuln-dt);p.camX+=(p.x-p.camX)*.08;p.camY+=(p.y-p.camY)*.08;return;}
@@ -274,7 +285,7 @@
             o.eaten=true;p.score++;p.r=Math.min(240,p.r+growth(o,p.r));p.pulse=1;sound(300+o.tier*70);updateHUD();break;
           }
         }
-        if(rival&&rival.r>o.r*1.1&&Math.hypot(o.x-rival.x,o.y-rival.y)<rival.r*.85)o.eaten=true;
+        if(rivals.some(enemy=>enemy.r>o.r*1.1&&Math.hypot(o.x-enemy.x,o.y-enemy.y)<enemy.r*.85))o.eaten=true;
       }
       objects=objects.filter(o=>!o.eaten||Math.random()<.996);
       if(objects.length<50)generateWorld();
@@ -286,19 +297,37 @@
         else if(p2.r>p1.r*1.12&&d<p2.r*.8){p2.r=Math.min(240,p2.r+4);p2.score+=5;respawn(p1,'Player 2');}
       }
 
-      if(rival){
-        let target=players[0],bd=1e9;
-        activePlayers().forEach(p=>{const d=Math.hypot(p.x-rival.x,p.y-rival.y);if(d<bd){bd=d;target=p;}});
-        const a=Math.atan2(target.y-rival.y,target.x-rival.x),speed=250*Math.pow(rival.r/22,.22);
-        rival.vx+=(Math.cos(a)*speed-rival.vx)*.04;rival.vy+=(Math.sin(a)*speed-rival.vy)*.04;
-        rival.x+=rival.vx*dt;rival.y+=rival.vy*dt;rival.r=Math.min(240,rival.r+dt*.05);rival.pulse=Math.max(0,rival.pulse-dt*4);
-        activePlayers().forEach(p=>{
-          if(!rival)return;
-          if(p.respawn>0)return;
-          const d=Math.hypot(p.x-rival.x,p.y-rival.y);
-          if(rival.r>p.r*1.03&&d<rival.r*.78&&p.invuln<=0)respawn(p,'Crimson Rival');
-          else if(p.r>rival.r*1.08&&d<p.r*.82){p.r=Math.min(240,p.r+7);p.score+=10;p.pulse=1;rival=null;showToast(p.id===1?'Player 1 ate the Rival!':'Player 2 ate the Rival!');sound(700,.18);}
-        });
+      for(let i=rivals.length-1;i>=0;i--){
+        const enemy=rivals[i];
+        const active=activePlayers();
+        const target=active.find(p=>p.id===enemy.targetId)||active[0];
+        let moveX=target.x-enemy.x,moveY=target.y-enemy.y;
+        const targetDistance=Math.hypot(moveX,moveY)||1;
+        moveX/=targetDistance;moveY/=targetDistance;
+        for(const other of rivals){
+          if(other===enemy)continue;
+          const dx=enemy.x-other.x,dy=enemy.y-other.y,d=Math.hypot(dx,dy);
+          if(d>0&&d<220){
+            const force=(220-d)/220*2;
+            moveX+=dx/d*force;moveY+=dy/d*force;
+          }
+        }
+        const a=Math.atan2(moveY,moveX),speed=210*Math.pow(enemy.r/22,.22);
+        enemy.vx+=(Math.cos(a)*speed-enemy.vx)*.04;enemy.vy+=(Math.sin(a)*speed-enemy.vy)*.04;
+        enemy.x+=enemy.vx*dt;enemy.y+=enemy.vy*dt;enemy.r=Math.min(240,enemy.r+dt*.05);enemy.pulse=Math.max(0,enemy.pulse-dt*4);
+        for(const p of activePlayers()){
+          if(p.respawn>0)continue;
+          const d=Math.hypot(p.x-enemy.x,p.y-enemy.y);
+          if(enemy.r>p.r*1.03&&d<enemy.r*.78&&p.invuln<=0){
+            respawn(p,'Crimson Rival');
+            break;
+          }
+          if(p.r>enemy.r*1.08&&d<p.r*.82){
+            p.r=Math.min(240,p.r+8);p.score+=10;p.pulse=1;rivals.splice(i,1);
+            showToast(p.id===1?'Player 1 ate a Rival!':'Player 2 ate a Rival!');sound(700,.18);
+            break;
+          }
+        }
       }
     }
 
@@ -349,13 +378,12 @@
       ctx.font='900 13px ui-rounded,system-ui';ctx.textAlign='center';ctx.fillStyle=p.color;ctx.fillText('P'+p.id,p.x,p.y-r-12);ctx.restore();
     }
 
-    function drawRival(p) {
-      if(!rival)return;
-      const r=rival.r,threat=rival.r>p.r*1.03,prey=p.r>rival.r*1.08;
-      ctx.save();ctx.fillStyle=threat?'#c92a3b':prey?'#1f9b72':'#d6972b';ctx.beginPath();ctx.arc(rival.x,rival.y,r+5,0,Math.PI*2);ctx.fill();
-      ctx.fillStyle='#2b0d14';ctx.beginPath();ctx.arc(rival.x,rival.y,r,0,Math.PI*2);ctx.fill();
-      ctx.fillStyle=threat?'#ff5964':'#ffd166';ctx.beginPath();ctx.arc(rival.x-r*.22,rival.y-r*.12,r*.1,0,Math.PI*2);ctx.arc(rival.x+r*.22,rival.y-r*.12,r*.1,0,Math.PI*2);ctx.fill();
-      ctx.font='900 12px ui-rounded,system-ui';ctx.textAlign='center';ctx.fillStyle=threat?'#b81d2c':prey?'#157a57':'#9c6811';ctx.fillText((rival.r/22).toFixed(1)+'x'+(prey?' EAT!':''),rival.x,rival.y-r-12);ctx.restore();
+    function drawRival(enemy,p) {
+      const r=enemy.r,threat=enemy.r>p.r*1.03,prey=p.r>enemy.r*1.08;
+      ctx.save();ctx.fillStyle=threat?'#c92a3b':prey?'#1f9b72':'#d6972b';ctx.beginPath();ctx.arc(enemy.x,enemy.y,r+5,0,Math.PI*2);ctx.fill();
+      ctx.fillStyle='#2b0d14';ctx.beginPath();ctx.arc(enemy.x,enemy.y,r,0,Math.PI*2);ctx.fill();
+      ctx.fillStyle=threat?'#ff5964':'#ffd166';ctx.beginPath();ctx.arc(enemy.x-r*.22,enemy.y-r*.12,r*.1,0,Math.PI*2);ctx.arc(enemy.x+r*.22,enemy.y-r*.12,r*.1,0,Math.PI*2);ctx.fill();
+      ctx.font='900 12px ui-rounded,system-ui';ctx.textAlign='center';ctx.fillStyle=threat?'#b81d2c':prey?'#157a57':'#9c6811';ctx.fillText((enemy.r/22).toFixed(1)+'x'+(prey?' EAT!':''),enemy.x,enemy.y-r-12);ctx.restore();
     }
 
     function drawPointer(p,vy,vh) {
@@ -372,7 +400,7 @@
       ctx.save();ctx.beginPath();ctx.rect(0,vy,W,vh);ctx.clip();
       ctx.translate(W/2,vy+vh/2);ctx.scale(p.zoom,p.zoom);ctx.translate(-p.camX,-p.camY);
       for(const o of objects){if(!o.eaten&&Math.abs(o.x-p.camX)<W/p.zoom+100&&Math.abs(o.y-p.camY)<vh/p.zoom+100)drawObject(o);}
-      activePlayers().forEach(drawHole);drawRival(p);
+      activePlayers().forEach(drawHole);rivals.forEach(enemy=>drawRival(enemy,p));
       ctx.restore();
       ctx.save();ctx.beginPath();ctx.rect(0,vy,W,vh);ctx.clip();
       if(p.respawn>0){ctx.fillStyle='#14232088';ctx.fillRect(0,vy,W,vh);ctx.fillStyle='#fff';ctx.textAlign='center';ctx.font='900 20px system-ui';ctx.fillText('Respawning in '+Math.ceil(p.respawn)+'...',W/2,vy+vh/2);}
